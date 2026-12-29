@@ -1,10 +1,10 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { Niivue } from '@niivue/niivue';
-import type { FocusController } from './focus-controller';
-import type { SlicePlanesController } from './slice-planes-controller';
-import ComparePane from './compare-pane';
+import type NiiVue from '@niivue/niivue/webgl2';
+import { mm2frac, type FocusController } from './focus-controller';
+import type { FocusMarker } from './focus-marker';
+import ComparePane, { sliceThirds } from './compare-pane';
 import StudyOverview from './study-overview';
 import FocusTimeline from './focus-timeline';
 import type { Vec3 } from '@/lib/focus-timeline';
@@ -75,6 +75,9 @@ type Point = {
   seriesId: string;
   studyId?: string;
 };
+/** `planes` overlays `render` with the crosshair planes and the focus marker:
+ * NiiVue draws either a volume render or slice planes, not both. */
+type Engines = { render: NiiVue; planes: NiiVue; slices: NiiVue };
 type Mode = 'both' | 'volume' | 'slices' | 'compare';
 const paletteNames: Record<string, string> = {
   silver: 'Silver',
@@ -91,6 +94,9 @@ const axes: Record<string, number[]> = {
   coronal: [0, 0],
   axial: [0, 90],
 };
+const homeView = { azimuth: 120, elevation: 10, scaleMultiplier: 1.05 };
+// NiiVue's MULTIPLANAR_TYPE; its module loads only in the browser.
+const MULTIPLANAR_TYPE = { COLUMN: 1, ROW: 3 };
 const sliceNames = ['Axial', 'Coronal', 'Sagittal'];
 function rangeValue(value: number | readonly number[]) {
   return Array.isArray(value) ? value[0] : (value as number);
@@ -137,7 +143,6 @@ export default function Viewer({
   const [planeOpacity, setPlaneOpacity] = useState(65);
   const [focusController, setFocusController] =
     useState<FocusController | null>(null);
-  const planesRef = useRef<SlicePlanesController | null>(null);
   const worldPoint = useRef<number[] | null>(null);
   const comparisonCanvas = useRef<HTMLCanvasElement | null>(null);
   const [comparisonReady, setComparisonReady] = useState(false);
@@ -170,15 +175,12 @@ export default function Viewer({
   const [captureUrl, setCaptureUrl] = useState('');
   const [saving, setSaving] = useState(false);
   const renderCanvas = useRef<HTMLCanvasElement>(null);
+  const planesCanvas = useRef<HTMLCanvasElement>(null);
   const sliceCanvas = useRef<HTMLCanvasElement>(null);
-  const engines = useRef<{ render: Niivue; slices: Niivue } | null>(null);
+  const engines = useRef<Engines | null>(null);
   const selectedRef = useRef('');
   const focusRef = useRef<FocusController | null>(null);
   const pendingBookmark = useRef<Point | null>(null);
-  const paletteRef = useRef('silver');
-  useEffect(() => {
-    paletteRef.current = palette;
-  }, [palette]);
   const loadQueue = useRef(Promise.resolve());
   const loadedSeriesId = useRef('');
   const study = manifest?.series.find((s) => s.id === selectedId);
@@ -234,53 +236,83 @@ export default function Viewer({
 
   useEffect(() => {
     let active = true;
-    let allocated: { render: Niivue; slices: Niivue } | null = null;
+    let allocated: Engines | null = null;
     let focus: FocusController | null = null;
-    let planeController: SlicePlanesController | null = null;
+    let marker: FocusMarker | null = null;
     async function setup() {
-      const [{ Niivue }, { FocusController }, { SlicePlanesController }] =
-        await Promise.all([
-          import('@niivue/niivue'),
-          import('./focus-controller'),
-          import('./slice-planes-controller'),
-        ]);
-      if (!active || !renderCanvas.current || !sliceCanvas.current) return;
+      const [
+        { default: NiiVue, SHOW_RENDER, SLICE_TYPE, VOLUME_RENDER_MODE },
+        { FocusController },
+        { FocusMarker },
+      ] = await Promise.all([
+        import('@niivue/niivue/webgl2'),
+        import('./focus-controller'),
+        import('./focus-marker'),
+      ]);
+      if (
+        !active ||
+        !renderCanvas.current ||
+        !planesCanvas.current ||
+        !sliceCanvas.current
+      )
+        return;
       const common = {
-        backColor: [0, 0, 0, 1] as [number, number, number, number],
         crosshairColor: [1, 0.72, 0.16, 1] as [number, number, number, number],
-        crosshairWidth: 1,
         crosshairGap: 6,
-        dragAndDropEnabled: false,
-        drawingEnabled: false,
-        loadingText: '',
-        isColorbar: false,
-        isRadiologicalConvention: true,
-        show3Dcrosshair: false,
-        forceDevicePixelRatio: 1,
+        isDragDropEnabled: false,
+        placeholderText: '',
+        isRadiological: true,
+        devicePixelRatio: 1,
       };
-      const render = new Niivue({
+      const view3D = {
         ...common,
-        isOrientCube: true,
-        crosshairColor: [1, 0.77, 0.4, 0.85],
-        crosshairWidth: 0.7,
-        crosshairGap: 5,
+        sliceType: SLICE_TYPE.RENDER,
+        ...homeView,
+        is3DCrosshairVisible: false,
+      };
+      const render = new NiiVue({
+        ...view3D,
+        clipPlaneColor: [0.7, 0.95, 0.82, -0.05],
+        volumeIllumination: 0.45,
+        volumeGradientOpacity: 0.12,
+        volumeSilhouette: 0.06,
       });
-      const slices = new Niivue({
+      const planes = new NiiVue({
+        ...view3D,
+        backgroundColor: [0, 0, 0, 0],
+        isOrientCubeVisible: false,
+        isInteractionEnabled: false,
+        volumeRenderMode: VOLUME_RENDER_MODE.SLICES,
+      });
+      const slices = new NiiVue({
         ...common,
-        isOrientCube: false,
-        fontMinPx: 12,
-        fontSizeScaling: 0.3,
+        isOrientCubeVisible: false,
+        showRender: SHOW_RENDER.NEVER,
+        isEqualSize: true,
+        isSagittalNoseLeft: false,
+        fontMinSize: 12,
+        fontScale: 0.3,
       });
-      allocated = { render, slices };
+      allocated = { render, planes, slices };
+      // Not broadcastTo: it updates its target one frame late, so the planes would trail.
+      render.addEventListener('change', ({ detail: { property, value } }) => {
+        if (
+          [
+            'azimuth',
+            'elevation',
+            'scaleMultiplier',
+            'renderPan',
+            'crosshairPos',
+          ].includes(property)
+        )
+          Object.assign(planes, { [property]: value });
+      });
       await render.attachToCanvas(renderCanvas.current);
+      if (!active) return;
+      await planes.attachToCanvas(planesCanvas.current);
       if (!active) return;
       await slices.attachToCanvas(sliceCanvas.current);
       if (!active) return;
-      planeController = new SlicePlanesController(render);
-      planesRef.current = planeController;
-      render.setSliceType(4);
-      render.setRenderAzimuthElevation(120, 10);
-      render.setScale(1.05);
       render.addColormap('neuroJade', {
         I: [0, 45, 100, 170, 225, 255],
         R: [0, 12, 52, 135, 208, 248],
@@ -295,14 +327,8 @@ export default function Viewer({
         B: [0, 19, 51, 111, 186, 243],
         A: [0, 0, 45, 125, 210, 255],
       });
-      render.setClipPlaneColor([0.7, 0.95, 0.82, -0.05]);
-      slices.setCustomLayout(
-        [0, 1, 2].map((sliceType, i) => ({
-          sliceType,
-          position: [0, i / 3, 1, 1 / 3],
-        })),
-      );
-      focus = new FocusController(render, slices, (location) => {
+      marker = new FocusMarker(planes);
+      focus = new FocusController(render, slices, marker, (location) => {
         if (!active) return;
         worldPoint.current = location.visible ? location.mm : null;
         setPoint({
@@ -337,12 +363,12 @@ export default function Viewer({
     return () => {
       active = false;
       focus?.dispose();
-      planeController?.dispose();
-      planesRef.current = null;
+      marker?.dispose();
       focusRef.current = null;
       engines.current = null;
-      allocated?.render.cleanup();
-      allocated?.slices.cleanup();
+      allocated?.render.destroy();
+      allocated?.planes.destroy();
+      allocated?.slices.destroy();
     };
   }, []);
 
@@ -358,9 +384,9 @@ export default function Viewer({
         const camera =
           loadedSeriesId.current === selected.id
             ? {
-                azimuth: pair.render.scene.renderAzimuth,
-                elevation: pair.render.scene.renderElevation,
-                scale: pair.render.scene.volScaleMultiplier,
+                azimuth: pair.render.azimuth,
+                elevation: pair.render.elevation,
+                scaleMultiplier: pair.render.scaleMultiplier,
               }
             : null;
         setLoading(true);
@@ -372,12 +398,14 @@ export default function Viewer({
           // NiiVue picks its parser from the name, so keep a real extension.
           name: `${selected.id}.nii.gz`,
           colormap: 'gray',
-          cal_min: selected.displayRange[0],
-          cal_max: selected.displayRange[1],
+          calMin: selected.displayRange[0],
+          calMax: selected.displayRange[1],
         };
-        for (const nv of [pair.render, pair.slices]) {
-          for (const volume of nv.volumes.slice()) nv.removeVolume(volume);
-        }
+        await Promise.all(
+          [pair.render, pair.planes, pair.slices].map((nv) =>
+            nv.removeAllVolumes(),
+          ),
+        );
         const loads = await Promise.allSettled([
           pair.render.loadVolumes([opts]),
           pair.slices.loadVolumes([opts]),
@@ -385,18 +413,9 @@ export default function Viewer({
         const failed = loads.find((result) => result.status === 'rejected');
         if (failed?.status === 'rejected') throw failed.reason;
         if (!active) return;
-        pair.render.setColormap(
-          pair.render.volumes[0].id,
-          paletteMaps[paletteRef.current],
-        );
-        await pair.render.setVolumeRenderIllumination(0.45);
-        await pair.render.setGradientOpacity(0.12, 0.06);
+        await pair.planes.loadVolumes([pair.render.volumes[0]]);
         if (!active) return;
-        pair.render.setRenderAzimuthElevation(
-          camera?.azimuth ?? 120,
-          camera?.elevation ?? 10,
-        );
-        pair.render.setScale(camera?.scale ?? 1.05);
+        Object.assign(pair.render, camera ?? homeView);
         loadedSeriesId.current = selected.id;
         const restore =
           pendingBookmark.current?.seriesId === selected.id
@@ -404,9 +423,7 @@ export default function Viewer({
             : null;
         const carry = worldPoint.current;
         const center = (restore?.frac ||
-          (carry
-            ? Array.from(pair.slices.mm2frac(carry, 0, true))
-            : [0.5, 0.5, 0.55])) as [number, number, number];
+          (carry ? mm2frac(pair.slices, carry) : [0.5, 0.5, 0.55])) as Vec3;
         pendingBookmark.current = null;
         focusRef.current?.reset(center, !!restore || !!carry);
         setBrightness(100);
@@ -441,15 +458,22 @@ export default function Viewer({
   useEffect(() => {
     if (!ready) return;
     const slices = engines.current?.slices;
-    slices?.setSliceMM(mode === 'compare');
-    slices?.setCustomLayout(
-      [0, 1, 2].map((sliceType, i) => ({
-        sliceType,
-        position:
-          (mode === 'slices' && !compact) || (mode === 'both' && compact)
-            ? [i / 3, 0, 1 / 3, 1]
-            : [0, i / 3, 1, 1 / 3],
-      })),
+    if (!slices) return;
+    const inRow =
+      (mode === 'slices' && !compact) || (mode === 'both' && compact);
+    // NiiVue's custom layouts are always world-aligned; equal multiplanar tiles
+    // also fill thirds of the pane and can follow the acquired image grid.
+    Object.assign(
+      slices,
+      mode === 'compare'
+        ? { sliceAlignment: 'world', customLayout: sliceThirds }
+        : {
+            sliceAlignment: 'image',
+            customLayout: null,
+            multiplanarType: inRow
+              ? MULTIPLANAR_TYPE.ROW
+              : MULTIPLANAR_TYPE.COLUMN,
+          },
     );
     const timer = window.setTimeout(
       () => window.dispatchEvent(new Event('resize')),
@@ -459,17 +483,17 @@ export default function Viewer({
   }, [mode, ready, immersive, compact, overviewOpen]);
 
   useEffect(() => {
-    const controller = planesRef.current;
-    if (!controller) return;
-    controller.enabled = planes;
-    controller.opacity = planeOpacity / 100;
-    engines.current?.render.drawScene();
+    if (!loading)
+      void engines.current?.planes.setVolume(0, {
+        opacity: planes ? planeOpacity / 100 : 0,
+      });
   }, [planes, planeOpacity, ready, loading]);
 
   useEffect(() => {
-    const nv = engines.current?.render;
-    if (nv?.volumes[0] && !loading)
-      nv.setColormap(nv.volumes[0].id, paletteMaps[palette]);
+    const pair = engines.current;
+    if (!pair || loading) return;
+    for (const nv of [pair.render, pair.planes])
+      void nv.setVolume(0, { colormap: paletteMaps[palette] });
   }, [palette, loading]);
 
   useEffect(() => {
@@ -481,11 +505,13 @@ export default function Viewer({
   useEffect(() => {
     if (loading || !study) return;
     const timer = window.setTimeout(() => {
-      const nv = engines.current?.render;
-      if (!nv?.volumes[0]) return;
-      nv.volumes[0].cal_min = study.displayRange[0];
-      nv.volumes[0].cal_max = (study.displayRange[1] * 100) / brightness;
-      nv.updateGLVolume();
+      const pair = engines.current;
+      if (!pair) return;
+      for (const nv of [pair.render, pair.planes])
+        void nv.setVolume(0, {
+          calMin: study.displayRange[0],
+          calMax: (study.displayRange[1] * 100) / brightness,
+        });
     }, 100);
     return () => clearTimeout(timer);
   }, [brightness, loading, study]);
@@ -497,10 +523,7 @@ export default function Viewer({
     const tick = (now: number) => {
       const nv = engines.current?.render;
       if (nv && previous && now - previous >= 33) {
-        nv.setRenderAzimuthElevation(
-          nv.scene.renderAzimuth + Math.min(now - previous, 100) * 0.008,
-          nv.scene.renderElevation,
-        );
+        nv.azimuth += Math.min(now - previous, 100) * 0.008;
         previous = now;
       }
       if (!previous) previous = now;
@@ -540,8 +563,7 @@ export default function Viewer({
     setRotate(false);
     setBrightness(100);
     setPalette('silver');
-    engines.current?.render.setRenderAzimuthElevation(120, 10);
-    engines.current?.render.setScale(1.05);
+    if (engines.current) Object.assign(engines.current.render, homeView);
   }, []);
   function openStudy(key: string, restore: Point | null = null) {
     if (!studies.some((s) => s.id === key)) return;
@@ -601,9 +623,18 @@ export default function Viewer({
     setSaving(true);
     try {
       setRotate(false);
+      // A viewer draws nothing while its GPU data is updating.
+      await Promise.all(
+        [pair.render, pair.planes, pair.slices].map((nv) =>
+          nv.whenUpdatesSettle(),
+        ),
+      );
       pair.render.drawScene();
+      pair.planes.drawScene();
       pair.slices.drawScene();
       focusRef.current?.redrawPeer();
+      // NiiVue draws on the next frame, whose pixels last only until it is shown.
+      await new Promise(requestAnimationFrame);
       const out = document.createElement('canvas');
       out.width = 1920;
       out.height = 1200;
@@ -629,14 +660,10 @@ export default function Viewer({
         const dh = source.height * scale;
         ctx.drawImage(source, x + (w - dw) / 2, y + (h - dh) / 2, dw, dh);
       };
-      if (mode !== 'slices' && mode !== 'compare' && renderCanvas.current)
-        drawContained(
-          renderCanvas.current,
-          24,
-          115,
-          mode === 'volume' ? 1872 : 1370,
-          995,
-        );
+      if (mode !== 'slices' && mode !== 'compare')
+        for (const layer of [renderCanvas.current, planesCanvas.current])
+          if (layer)
+            drawContained(layer, 24, 115, mode === 'volume' ? 1872 : 1370, 995);
       if (
         mode === 'compare' &&
         sliceCanvas.current &&
@@ -1165,6 +1192,11 @@ export default function Viewer({
               <canvas
                 ref={renderCanvas}
                 aria-label="3D volume rendering of the MRI. Drag to rotate, scroll to zoom."
+              />
+              <canvas
+                ref={planesCanvas}
+                className="planes-layer"
+                aria-hidden="true"
               />
               <div className="render-label">
                 <span className="status-dot" />

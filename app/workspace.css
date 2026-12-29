@@ -449,6 +449,9 @@ button {
   min-height: 0;
   touch-action: none;
 }
+.render-pane .planes-layer {
+  pointer-events: none;
+}
 .render-label {
   top: 15px;
   left: 15px;

@@ -72,6 +72,9 @@ npm run check        # lint, typecheck, Node tests
 npm run test:import  # Python tests, including the demo import
 ```
 
+`npm run up` rebuilds only when the Git revision changes. To see uncommitted
+edits, use `npm run dev`, or `npm run build` before `npm run up`.
+
 Run all three checks before you finish. The README describes the project
 layout; `CONTRIBUTING.md` has the rules for changes. OpenMRI is a viewer: it
 must not detect, measure, or diagnose. The demo study is the only real

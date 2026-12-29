@@ -1,7 +1,13 @@
 'use client';
 import { useEffect, useRef, useState } from 'react';
-import type { Niivue } from '@niivue/niivue';
-import { FocusController } from './focus-controller';
+import type NiiVue from '@niivue/niivue/webgl2';
+import {
+  destroyViewer,
+  FocusController,
+  frac2mm,
+  mm2frac,
+} from './focus-controller';
+import { FocusMarker } from './focus-marker';
 import type { Vec3 } from '@/lib/focus-timeline';
 export type CameraState = {
   azimuth: number;
@@ -10,12 +16,25 @@ export type CameraState = {
   pan: [number, number, number, number];
 };
 export type TimelineView = 'all' | 'axial' | 'coronal' | 'sagittal' | 'volume';
-const snapshot = (n: Niivue): CameraState => ({
-  azimuth: n.scene.renderAzimuth,
-  elevation: n.scene.renderElevation,
-  scale: n.scene.volScaleMultiplier,
-  pan: [...n.scene.pan2Dxyzmm] as CameraState['pan'],
+const snapshot = (n: NiiVue): CameraState => ({
+  azimuth: n.azimuth,
+  elevation: n.elevation,
+  scale: n.scaleMultiplier,
+  pan: [...n.pan2Dxyzmm] as CameraState['pan'],
 });
+const focusRegion = ([x, y, z]: Vec3, radius: number) =>
+  new File(
+    [
+      JSON.stringify({
+        nodeScale: 1,
+        nodeColormap: 'hot',
+        nodeMaxColor: 1,
+        nodes: [{ name: '', x, y, z, colorValue: 0.65, sizeValue: radius }],
+        edges: [],
+      }),
+    ],
+    'focus-region.jcon',
+  );
 export default function TimelineVolume(props: {
   url: string;
   range: number[];
@@ -31,50 +50,49 @@ export default function TimelineVolume(props: {
   onReady?: (ready: boolean, thumbnail?: string) => void;
 }) {
   const canvas = useRef<HTMLCanvasElement>(null),
-    nv = useRef<Niivue | null>(null),
+    nv = useRef<NiiVue | null>(null),
     focus = useRef<FocusController | null>(null);
   const current = useRef(props);
   useEffect(() => {
     current.current = props;
   }, [props]);
-  const appliedEngine = useRef<Niivue | null>(null);
+  const appliedEngine = useRef<NiiVue | null>(null);
   const emittedPoint = useRef<Vec3 | null>(null);
   const applying = useRef(false),
     lastCamera = useRef('');
   const [status, setStatus] = useState('Opening the volume…'),
     [failed, setFailed] = useState(false),
-    [loaded, setLoaded] = useState(0);
+    [loaded, setLoaded] = useState(0),
+    [regionLoads, setRegionLoads] = useState(0);
   useEffect(() => {
     let alive = true,
       finished = false,
-      engine: Niivue | null = null,
+      engine: NiiVue | null = null,
       controller: FocusController | null = null,
+      marker: FocusMarker | null = null,
       frame = 0;
     const dispose = () => {
       controller?.dispose();
-      engine?.cleanup();
-      engine?.gl?.getExtension('WEBGL_lose_context')?.loseContext();
+      marker?.dispose();
+      if (engine) destroyViewer(engine);
     };
     async function load() {
       setStatus('Opening the volume…');
       setFailed(false);
       current.current.onReady?.(false);
-      const { Niivue } = await import('@niivue/niivue');
+      const { default: NiiVue } = await import('@niivue/niivue/webgl2');
       if (!alive || !canvas.current) return;
-      engine = new Niivue({
-        backColor: [0, 0, 0, 1],
+      engine = new NiiVue({
         crosshairColor: [1, 0.72, 0.16, 1],
-        crosshairWidth: 1,
         crosshairGap: 5,
-        isSliceMM: true,
-        isRadiologicalConvention: true,
-        forceDevicePixelRatio: 1,
-        fontMinPx: 11,
-        show3Dcrosshair: false,
+        sliceAlignment: 'world',
+        isRadiological: true,
+        isSagittalNoseLeft: false,
+        devicePixelRatio: 1,
+        fontMinSize: 11,
         clipPlaneColor: [0, 0, 0, 0],
-        isOrientCube: true,
-        dragAndDropEnabled: false,
-        loadingText: '',
+        isDragDropEnabled: false,
+        placeholderText: '',
       });
       await engine.attachToCanvas(canvas.current);
       if (!alive) return;
@@ -83,14 +101,15 @@ export default function TimelineVolume(props: {
           url: props.url,
           name: 'timeline.nii.gz',
           colormap: 'gray',
-          cal_min: props.range[0],
-          cal_max: props.range[1],
+          calMin: props.range[0],
+          calMax: props.range[1],
         },
       ]);
       if (!alive) return;
       nv.current = engine;
       emittedPoint.current = null;
-      controller = new FocusController(engine, engine, (location) => {
+      marker = new FocusMarker(engine);
+      controller = new FocusController(engine, engine, marker, (location) => {
         if (!applying.current && location.visible) {
           emittedPoint.current = location.mm as Vec3;
           current.current.onPoint(location.mm as Vec3);
@@ -137,22 +156,24 @@ export default function TimelineVolume(props: {
   useEffect(() => {
     const n = nv.current;
     if (!n) return;
+    // The flag also hides the crosshair on 2D slices, so only a lone 3D view clears it.
+    n.is3DCrosshairVisible = props.view !== 'volume';
     if (props.view === 'all')
-      n.setCustomLayout([
+      n.customLayout = [
         { sliceType: 4, position: [0, 0, 0.58, 1] },
         { sliceType: 0, position: [0.58, 0, 0.42, 1 / 3] },
         { sliceType: 1, position: [0.58, 1 / 3, 0.42, 1 / 3] },
         { sliceType: 2, position: [0.58, 2 / 3, 0.42, 1 / 3] },
-      ]);
+      ];
     else
-      n.setCustomLayout([
+      n.customLayout = [
         {
           sliceType: { axial: 0, coronal: 1, sagittal: 2, volume: 4 }[
             props.view
           ],
           position: [0, 0, 1, 1],
         },
-      ]);
+      ];
     n.drawScene();
   }, [props.view, loaded]);
   useEffect(() => {
@@ -168,61 +189,66 @@ export default function TimelineVolume(props: {
         !existing ||
         existing.some((v, i) => Math.abs(v - props.point![i]) > 0.0001)
       )
-        f.reset(Array.from(n.mm2frac(props.point, 0, true)) as Vec3, true);
+        f.reset(mm2frac(n, props.point), true);
     } else f.reset([0.5, 0.5, 0.5], false);
     applying.current = false;
     appliedEngine.current = n;
     // A physical sphere marks the saved neighbourhood; the point marker stays visible through tissue.
-    while (n.meshes.length) n.removeMesh(n.meshes[0]);
-    if (props.point) {
-      n.loadConnectome({
-        name: 'Focus region',
-        nodeScale: 1,
-        nodeColormap: 'hot',
-        nodeMinColor: 0,
-        nodeMaxColor: 1,
-        showLegend: false,
-        nodes: {
-          names: [''],
-          prefilled: [],
-          X: [props.point[0]],
-          Y: [props.point[1]],
-          Z: [props.point[2]],
-          Color: [0.65],
-          Size: [props.radius],
-        },
-        edges: [],
-      });
-      if (n.meshes[0]) n.meshes[0].opacity = 0.22;
-    }
-    n.drawScene();
+    const region = n.loadMeshes(
+      props.point
+        ? [
+            {
+              url: focusRegion(props.point, props.radius),
+              opacity: 0.22,
+            },
+          ]
+        : [],
+    );
+    // The old sphere is already gone, which resized the scene box.
+    f.apply();
+    region
+      .then(() => {
+        if (nv.current !== n) return;
+        f.apply();
+        setRegionLoads((count) => count + 1);
+      })
+      .catch((e: unknown) => console.warn('Focus region not drawn', e));
   }, [props.point, props.radius, loaded]);
   useEffect(() => {
     const n = nv.current;
     if (!n) return;
-    n.scene.renderAzimuth = props.camera.azimuth;
-    n.scene.renderElevation = props.camera.elevation;
-    n.scene.volScaleMultiplier = props.camera.scale;
-    n.scene.pan2Dxyzmm = [...props.camera.pan];
+    n.azimuth = props.camera.azimuth;
+    n.elevation = props.camera.elevation;
+    n.scaleMultiplier = props.camera.scale;
+    n.pan2Dxyzmm = [...props.camera.pan];
     if (props.crop && props.point) {
-      const lo = Array.from(n.frac2mm([0, 0, 0], 0, true)),
-        hi = Array.from(n.frac2mm([1, 1, 1], 0, true));
+      const lo = frac2mm(n, [0, 0, 0]),
+        hi = frac2mm(n, [1, 1, 1]);
       const zoom = Math.max(
         1,
         Math.min(
           8,
-          Math.max(...hi.slice(0, 3).map((v, i) => Math.abs(v - lo[i]))) /
+          Math.max(...hi.map((v, i) => Math.abs(v - lo[i]))) /
             (props.radius * 6),
         ),
       );
-      n.scene.pan2Dxyzmm = [
-        ...props.point.map((v, i) => (hi[i] + lo[i]) / 2 - v * zoom),
+      // Pan is measured from the centre of the scene box, which holds the region too.
+      const { extentsMin, extentsMax } = n.model;
+      n.pan2Dxyzmm = [
+        ...props.point.map((v, i) => (extentsMin[i] + extentsMax[i]) / 2 - v),
         zoom,
       ] as CameraState['pan'];
     }
     lastCamera.current = JSON.stringify(snapshot(n));
     n.drawScene();
-  }, [props.camera, props.crop, props.point, props.radius, loaded]);
+  }, [
+    props.camera,
+    props.crop,
+    props.point,
+    props.radius,
+    loaded,
+    regionLoads,
+  ]);
   useEffect(() => {
     const n = nv.current;
     if (n) {
@@ -232,10 +258,13 @@ export default function TimelineVolume(props: {
   }, [props.cut, loaded]);
   useEffect(() => {
     if (!loaded) return;
-    const timer = setTimeout(() => {
+    const timer = setTimeout(async () => {
+      await nv.current?.whenUpdatesSettle();
+      nv.current?.drawScene();
+      // NiiVue draws on the next frame, whose pixels last only until it is shown.
+      await new Promise(requestAnimationFrame);
       const n = nv.current;
       if (!n?.canvas) return;
-      n.drawScene();
       // Small local preview, never a second persistent GPU volume.
       const preview = document.createElement('canvas');
       preview.width = 240;

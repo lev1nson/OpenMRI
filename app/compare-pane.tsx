@@ -2,8 +2,9 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { LoaderCircle, RotateCcw } from 'lucide-react';
-import type { Niivue } from '@niivue/niivue';
-import type { FocusController } from './focus-controller';
+import type NiiVue from '@niivue/niivue/webgl2';
+import type { CustomLayoutTile } from '@niivue/niivue/webgl2';
+import { destroyViewer, type FocusController } from './focus-controller';
 
 type CompareSeries = {
   id: string;
@@ -12,6 +13,11 @@ type CompareSeries = {
   displayRange: number[];
 };
 const sliceNames = ['Axial', 'Coronal', 'Sagittal'];
+/** Axial, coronal and sagittal, top to bottom. */
+export const sliceThirds: CustomLayoutTile[] = [0, 1, 2].map((sliceType) => ({
+  sliceType,
+  position: [0, sliceType / 3, 1, 1 / 3],
+}));
 export default function ComparePane({
   series,
   focus,
@@ -28,43 +34,35 @@ export default function ComparePane({
   const [retry, setRetry] = useState(0);
   useEffect(() => {
     let active = true;
-    let nv: Niivue | null = null;
+    let nv: NiiVue | null = null;
     let settled = false;
     let released = false;
     function release() {
       if (!nv || released) return;
       released = true;
-      nv.cleanup();
-      nv.gl?.getExtension('WEBGL_lose_context')?.loseContext();
+      destroyViewer(nv);
     }
     async function load() {
       setLoading(true);
       setError('');
-      const { Niivue } = await import('@niivue/niivue');
+      const { default: NiiVue } = await import('@niivue/niivue/webgl2');
       if (!active || !canvas.current) return;
-      nv = new Niivue({
-        backColor: [0, 0, 0, 1],
+      nv = new NiiVue({
         crosshairColor: [1, 0.77, 0.4, 0.85],
-        crosshairWidth: 1,
         crosshairGap: 6,
-        isSliceMM: true,
-        isRadiologicalConvention: true,
-        forceDevicePixelRatio: 1,
-        fontMinPx: 12,
-        fontSizeScaling: 0.3,
-        isOrientCube: false,
-        dragAndDropEnabled: false,
-        drawingEnabled: false,
-        loadingText: '',
+        sliceAlignment: 'world',
+        isRadiological: true,
+        isSagittalNoseLeft: false,
+        devicePixelRatio: 1,
+        fontMinSize: 12,
+        fontScale: 0.3,
+        isOrientCubeVisible: false,
+        isDragDropEnabled: false,
+        placeholderText: '',
       });
       await nv.attachToCanvas(canvas.current);
       if (!active) return;
-      nv.setCustomLayout(
-        [0, 1, 2].map((sliceType, i) => ({
-          sliceType,
-          position: [0, i / 3, 1, 1 / 3],
-        })),
-      );
+      nv.customLayout = sliceThirds;
       await nv.loadVolumes([
         {
           url: series.url.startsWith('/api/')
@@ -72,8 +70,8 @@ export default function ComparePane({
             : `/api/${series.url}`,
           name: `${series.id}.nii.gz`,
           colormap: 'gray',
-          cal_min: series.displayRange[0],
-          cal_max: series.displayRange[1],
+          calMin: series.displayRange[0],
+          calMax: series.displayRange[1],
         },
       ]);
       if (!active) return;
@@ -96,13 +94,13 @@ export default function ComparePane({
       active = false;
       focus.setPeer(null);
       onCanvas(null);
-      nv?.cleanup();
       if (settled) release();
     };
   }, [series, focus, retry, onCanvas]);
   return (
     <div className="compare-pane">
       <canvas
+        key={retry} // Cleanup loses the WebGL context, so a retry needs a new canvas.
         ref={canvas}
         aria-label={`Slices of the comparison series ${series.label}. Clicks and scrolling are linked to the main series.`}
       />

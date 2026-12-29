@@ -151,7 +151,7 @@ It contains medical images and personal details.
 npm run dev          # dev server on 127.0.0.1:4173
 npm run lint         # oxlint
 npm run typecheck    # tsc
-npm test             # Node tests: focus controller, slice planes, timeline service, contracts
+npm test             # Node tests: focus controller, timeline service, contracts
 npm run test:import  # Python tests: ZIP import, real dcm2niix conversion, registration
 npm run format       # oxfmt
 npm run check        # lint, typecheck and the Node tests together
@@ -168,8 +168,8 @@ app/                      served by vinext, Next.js style
   welcome.tsx               welcome screen with recent studies
   intro.tsx                 entering transition played over the loading viewer
   viewer.tsx                main viewer: 3D volume and three slices
-  focus-controller.ts       focus marker, smooth slice navigation, linked panes
-  slice-planes-controller.ts  slice planes drawn inside the 3D volume
+  focus-controller.ts       smooth slice navigation, linked panes
+  focus-marker.ts           focus and bookmark markers drawn in the 3D view
   compare-pane.tsx          second series with a linked cursor
   focus-timeline.tsx        registration and comparison across dates
   timeline-volume.tsx       NiiVue instance used by the timeline

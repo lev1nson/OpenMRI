@@ -19,8 +19,9 @@ npm run check        # lint, typecheck, Node tests
 npm run test:import  # Python tests: ZIP import, dcm2niix conversion, registration
 ```
 
-CI runs the same commands on Linux with Node 22 and Python 3.12 and 3.14, and
-checks that `npm run demo` loads the demo study.
+CI runs the same commands on Linux with Node 22 and Python 3.12 and 3.14,
+checks that `npm run demo` loads the demo study, and checks that `npm run dev`
+serves the app on `127.0.0.1:4173`.
 
 ## Rules that matter here
 
